@@ -1,0 +1,352 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Project files banao
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.gaanaplayer"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.gaanaplayer"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.media3:media3-exoplayer:1.3.1")
+              implementation("androidx.media3:media3-session:1.3.1")
+              implementation("androidx.media3:media3-ui:1.3.1")
+              implementation("com.google.guava:guava:33.0.0-android")
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.AppCompat.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".PlaybackService"
+                      android:exported="true"
+                      android:foregroundServiceType="mediaPlayback">
+                      <intent-filter>
+                          <action android:name="androidx.media3.session.MediaSessionService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/example/gaanaplayer
+          cat > app/src/main/java/com/example/gaanaplayer/MainActivity.kt <<'EOF'
+          package com.example.gaanaplayer
+
+          import android.Manifest
+          import android.content.ComponentName
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.OpenableColumns
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.ListView
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.MediaMetadata
+          import androidx.media3.common.Player
+          import androidx.media3.common.util.UnstableApi
+          import androidx.media3.session.MediaController
+          import androidx.media3.session.SessionToken
+          import androidx.media3.ui.PlayerControlView
+
+          @UnstableApi
+          class MainActivity : AppCompatActivity() {
+
+              private var controller: MediaController? = null
+              private lateinit var controls: PlayerControlView
+              private lateinit var titleView: TextView
+              private lateinit var adapter: ArrayAdapter<String>
+              private val titles = mutableListOf<String>()
+
+              private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+                  addUris(uris)
+              }
+              private val notifPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+              private val listener = object : Player.Listener {
+                  override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = refresh()
+                  override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) = refresh()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  controls = findViewById(R.id.controls)
+                  titleView = findViewById(R.id.title)
+                  val list = findViewById<ListView>(R.id.list)
+                  adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, titles) {
+                      override fun getView(position: Int, convertView: android.view.View?, parent: android.view.ViewGroup): android.view.View {
+                          val v = super.getView(position, convertView, parent) as TextView
+                          val current = position == controller?.currentMediaItemIndex
+                          v.setTextColor(if (current) 0xFFFFA62B.toInt() else 0xFFF3EEFC.toInt())
+                          return v
+                      }
+                  }
+                  list.adapter = adapter
+                  list.setOnItemClickListener { _, _, position, _ ->
+                      controller?.apply {
+                          seekToDefaultPosition(position)
+                          prepare()
+                          play()
+                      }
+                  }
+                  findViewById<Button>(R.id.add).setOnClickListener { picker.launch(arrayOf("audio/*")) }
+
+                  if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
+                  val future = MediaController.Builder(this, token).buildAsync()
+                  future.addListener({
+                      val c = future.get()
+                      controller = c
+                      controls.player = c
+                      controls.show()
+                      c.addListener(listener)
+                      refresh()
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              override fun onStop() {
+                  controller?.removeListener(listener)
+                  controls.player = null
+                  controller?.release()
+                  controller = null
+                  super.onStop()
+              }
+
+              private fun addUris(uris: List<Uri>) {
+                  val c = controller ?: return
+                  if (uris.isEmpty()) return
+                  val wasEmpty = c.mediaItemCount == 0
+                  val items = uris.map { uri ->
+                      try {
+                          contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      } catch (_: Exception) { }
+                      MediaItem.Builder()
+                          .setUri(uri)
+                          .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(uri).build())
+                          .setMediaMetadata(MediaMetadata.Builder().setTitle(nameOf(uri)).build())
+                          .build()
+                  }
+                  c.addMediaItems(items)
+                  if (wasEmpty) {
+                      c.prepare()
+                      c.play()
+                  }
+              }
+
+              private fun nameOf(uri: Uri): String {
+                  contentResolver.query(uri, null, null, null, null)?.use { cur ->
+                      val i = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                      if (i >= 0 && cur.moveToFirst()) return cur.getString(i).substringBeforeLast('.')
+                  }
+                  return "Gaana"
+              }
+
+              private fun refresh() {
+                  val c = controller ?: return
+                  titles.clear()
+                  for (i in 0 until c.mediaItemCount) {
+                      titles.add(c.getMediaItemAt(i).mediaMetadata.title?.toString() ?: "Gaana ${i + 1}")
+                  }
+                  adapter.notifyDataSetChanged()
+                  titleView.text = c.mediaMetadata.title ?: "Gaana chuno"
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/gaanaplayer
+          cat > app/src/main/java/com/example/gaanaplayer/PlaybackService.kt <<'EOF'
+          package com.example.gaanaplayer
+
+          import android.content.Intent
+          import androidx.media3.common.AudioAttributes
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.session.MediaSession
+          import androidx.media3.session.MediaSessionService
+
+          /** Gaana background mein chalata hai aur notification / lock screen controls deta hai. */
+          class PlaybackService : MediaSessionService() {
+              private var session: MediaSession? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val player = ExoPlayer.Builder(this)
+                      .setAudioAttributes(AudioAttributes.DEFAULT, true)
+                      .setHandleAudioBecomingNoisy(true)
+                      .build()
+                  session = MediaSession.Builder(this, player).build()
+              }
+
+              override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
+
+              override fun onTaskRemoved(rootIntent: Intent?) {
+                  val p = session?.player
+                  if (p == null || !p.playWhenReady || p.mediaItemCount == 0) stopSelf()
+              }
+
+              override fun onDestroy() {
+                  session?.run {
+                      player.release()
+                      release()
+                  }
+                  session = null
+                  super.onDestroy()
+              }
+          }
+          EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_main.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#17122B"
+              android:fitsSystemWindows="true"
+              android:orientation="vertical"
+              android:padding="16dp">
+
+              <TextView
+                  android:id="@+id/title"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:ellipsize="end"
+                  android:gravity="center"
+                  android:maxLines="1"
+                  android:paddingTop="24dp"
+                  android:paddingBottom="8dp"
+                  android:text="Gaana chuno"
+                  android:textColor="#F3EEFC"
+                  android:textSize="24sp"
+                  android:textStyle="bold" />
+
+              <androidx.media3.ui.PlayerControlView
+                  android:id="@+id/controls"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  app:repeat_toggle_modes="one|all"
+                  app:show_shuffle_button="true"
+                  app:show_timeout="0" />
+
+              <Button
+                  android:id="@+id/add"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="8dp"
+                  android:backgroundTint="#FFA62B"
+                  android:text="+ Gaane add karo"
+                  android:textColor="#17122B" />
+
+              <ListView
+                  android:id="@+id/list"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_marginTop="8dp"
+                  android:layout_weight="1"
+                  android:divider="#3A2F63"
+                  android:dividerHeight="1dp" />
+          </LinearLayout>
+          EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="app_name">Gaana Player</string>
+          </resources>
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          EOF
+          mkdir -p gradle/wrapper
+          cat > gradle/wrapper/gradle-wrapper.properties <<'EOF'
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "GaanaPlayer"
+          include(":app")
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+      - name: APK banao
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GaanaPlayer-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
